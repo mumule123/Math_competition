@@ -75,23 +75,48 @@ class ComprehensiveFeatureExtractor:
         for fault_type in ['B', 'IR', 'OR']:
             fault_path = os.path.join(base_path, fault_type)
             if os.path.exists(fault_path):
-                for load_dir in os.listdir(fault_path):
-                    load_path = os.path.join(fault_path, load_dir)
-                    if os.path.isdir(load_path):
-                        for mat_file in glob.glob(os.path.join(load_path, "*.mat")):
-                            try:
-                                signal_data = self._extract_signal_data(loadmat(mat_file))
-                                if signal_data is not None:
-                                    filename = os.path.basename(mat_file)
-                                    key = f"{sampling_rate}Hz_{fault_type}_{load_dir}_{filename}"
-                                    data[key] = {
-                                        'data': signal_data,
-                                        'fault_type': self.fault_types[fault_type],
-                                        'sampling_rate': sampling_rate,
-                                        'location': 'DE'
-                                    }
-                            except Exception as e:
-                                print(f"Failed to load: {mat_file}, Error: {e}")
+                if fault_type == 'OR':
+                    # OR数据有特殊的二层目录结构：OR/Centered/0007/, OR/Opposite/0007/, OR/Orthogonal/0007/
+                    for position_dir in os.listdir(fault_path):
+                        position_path = os.path.join(fault_path, position_dir)
+                        if os.path.isdir(position_path):
+                            for load_dir in os.listdir(position_path):
+                                load_path = os.path.join(position_path, load_dir)
+                                if os.path.isdir(load_path):
+                                    for mat_file in glob.glob(os.path.join(load_path, "*.mat")):
+                                        try:
+                                            signal_data = self._extract_signal_data(loadmat(mat_file))
+                                            if signal_data is not None:
+                                                filename = os.path.basename(mat_file)
+                                                key = f"{sampling_rate}Hz_{fault_type}_{position_dir}_{load_dir}_{filename}"
+                                                data[key] = {
+                                                    'data': signal_data,
+                                                    'fault_type': self.fault_types[fault_type],
+                                                    'sampling_rate': sampling_rate,
+                                                    'location': 'DE',
+                                                    'position': position_dir
+                                                }
+                                        except Exception as e:
+                                            print(f"Failed to load: {mat_file}, Error: {e}")
+                else:
+                    # B和IR数据的标准结构：B/0007/, IR/0007/
+                    for load_dir in os.listdir(fault_path):
+                        load_path = os.path.join(fault_path, load_dir)
+                        if os.path.isdir(load_path):
+                            for mat_file in glob.glob(os.path.join(load_path, "*.mat")):
+                                try:
+                                    signal_data = self._extract_signal_data(loadmat(mat_file))
+                                    if signal_data is not None:
+                                        filename = os.path.basename(mat_file)
+                                        key = f"{sampling_rate}Hz_{fault_type}_{load_dir}_{filename}"
+                                        data[key] = {
+                                            'data': signal_data,
+                                            'fault_type': self.fault_types[fault_type],
+                                            'sampling_rate': sampling_rate,
+                                            'location': 'DE'
+                                        }
+                                except Exception as e:
+                                    print(f"Failed to load: {mat_file}, Error: {e}")
         return data
     
     def _load_normal_data(self, normal_path, sampling_rate):
@@ -556,7 +581,7 @@ def main():
     dataset = extractor.build_comprehensive_dataset()
     
     # 保存数据集
-    dataset.to_excel(os.path.join(last_path,"02_特征提取","comprehensive_features.xlsx"), index=False)
+    dataset.to_csv(os.path.join(last_path,"02_特征提取","comprehensive_features.csv"), index=False)
     print("Comprehensive features saved to comprehensive_features.csv")
     
     # 绘制特征分布

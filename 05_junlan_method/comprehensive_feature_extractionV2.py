@@ -9,6 +9,7 @@ import os
 import glob
 from scipy.io import loadmat
 import warnings
+import time
 warnings.filterwarnings('ignore')
 
 # 新增导入用于高级特征
@@ -87,25 +88,49 @@ class ComprehensiveFeatureExtractor:
         for fault_type in ['B', 'IR', 'OR']:
             fault_path = os.path.join(base_path, fault_type)
             if os.path.exists(fault_path):
-                for load_dir in os.listdir(fault_path):
-                    load_path = os.path.join(fault_path, load_dir)
-                    if os.path.isdir(load_path):
-                        for mat_file in glob.glob(os.path.join(load_path, "*.mat")):
-                            try:
-                                signal_data = self._extract_signal_data(loadmat(mat_file))
-                                if signal_data is not None:
-                                    filename = os.path.basename(mat_file)
-                                    key = f"{sampling_rate}Hz_{fault_type}_{load_dir}_{filename}"
-                                    data[key] = {
-                                        'data': signal_data,
-                                        'fault_type': self.fault_types[fault_type],
-                                        'sampling_rate': sampling_rate,
-                                        'location': 'DE'
-                                    }
-                            except Exception as e:
-                                print(f"Failed to load: {mat_file}, Error: {e}")
+                if fault_type == 'OR':
+                    # OR数据有特殊的二层目录结构：OR/Centered/0007/, OR/Opposite/0007/, OR/Orthogonal/0007/
+                    for position_dir in os.listdir(fault_path):
+                        position_path = os.path.join(fault_path, position_dir)
+                        if os.path.isdir(position_path):
+                            for load_dir in os.listdir(position_path):
+                                load_path = os.path.join(position_path, load_dir)
+                                if os.path.isdir(load_path):
+                                    for mat_file in glob.glob(os.path.join(load_path, "*.mat")):
+                                        try:
+                                            signal_data = self._extract_signal_data(loadmat(mat_file))
+                                            if signal_data is not None:
+                                                filename = os.path.basename(mat_file)
+                                                key = f"{sampling_rate}Hz_{fault_type}_{position_dir}_{load_dir}_{filename}"
+                                                data[key] = {
+                                                    'data': signal_data,
+                                                    'fault_type': self.fault_types[fault_type],
+                                                    'sampling_rate': sampling_rate,
+                                                    'location': 'DE',
+                                                    'position': position_dir
+                                                }
+                                        except Exception as e:
+                                            print(f"Failed to load: {mat_file}, Error: {e}")
+                else:
+                    # B和IR数据的标准结构：B/0007/, IR/0007/
+                    for load_dir in os.listdir(fault_path):
+                        load_path = os.path.join(fault_path, load_dir)
+                        if os.path.isdir(load_path):
+                            for mat_file in glob.glob(os.path.join(load_path, "*.mat")):
+                                try:
+                                    signal_data = self._extract_signal_data(loadmat(mat_file))
+                                    if signal_data is not None:
+                                        filename = os.path.basename(mat_file)
+                                        key = f"{sampling_rate}Hz_{fault_type}_{load_dir}_{filename}"
+                                        data[key] = {
+                                            'data': signal_data,
+                                            'fault_type': self.fault_types[fault_type],
+                                            'sampling_rate': sampling_rate,
+                                            'location': 'DE'
+                                        }
+                                except Exception as e:
+                                    print(f"Failed to load: {mat_file}, Error: {e}")
         return data
-    
     def _load_normal_data(self, normal_path, sampling_rate):
         """加载正常数据"""
         data = {}
@@ -725,42 +750,60 @@ class ComprehensiveFeatureExtractor:
         return features
     
     def _rqa_features(self, signal_data):
-        """递归量化分析(RQA)特征"""
+        """递归量化分析(RQA)特征 - 平衡版本"""
         features = {}
         
         try:
-            # 简化的RQA实现
-            # 实际应用中应该使用专门的RQA库
+            # 使用合理的信号长度，既保证特征质量又控制计算复杂度
+            if len(signal_data) > 1024:
+                # 使用下采样而不是简单截断，保留信号特征
+                step = len(signal_data) // 1024
+                signal_data = signal_data[::step][:1024]
             
             # 创建相空间重构 (嵌入维度=3, 延迟=1)
             embedded = self._phase_space_reconstruction(signal_data, dimension=3, delay=1)
             
-            if embedded.shape[0] > 10:
-                # 计算距离矩阵
-                distances = squareform(pdist(embedded))
+            if embedded.shape[0] > 20:  # 提高最小要求
+                # 为大型数据集使用采样策略
+                if embedded.shape[0] > 200:
+                    # 均匀采样200个点
+                    indices = np.linspace(0, embedded.shape[0]-1, 200, dtype=int)
+                    embedded_sample = embedded[indices]
+                else:
+                    embedded_sample = embedded
                 
-                # 递归率计算 (使用固定阈值)
-                threshold = np.std(distances) * 0.1
+                # 计算距离矩阵
+                distances = squareform(pdist(embedded_sample))
+                
+                # 自适应阈值计算
+                threshold = np.percentile(distances, 10)  # 使用10%分位数作为阈值
                 recurrence_matrix = distances < threshold
                 
                 # 递归率
                 features['rqa_recurrence_rate'] = np.sum(recurrence_matrix) / (recurrence_matrix.shape[0] ** 2)
                 
-                # 确定性 (对角线结构)
+                # 改进的确定性计算 - 检测真正的对角线结构
                 diagonal_lines = []
-                for i in range(len(recurrence_matrix)):
-                    for j in range(i+1, min(i+50, len(recurrence_matrix))):
-                        if recurrence_matrix[i, j]:
-                            length = 1
-                            k = 1
-                            while j+k < len(recurrence_matrix) and i+k < len(recurrence_matrix) and recurrence_matrix[i+k, j+k]:
-                                length += 1
-                                k += 1
-                            if length > 1:
-                                diagonal_lines.append(length)
+                min_line_length = 2
+                
+                # 检查主对角线附近的递归结构
+                for offset in range(1, min(20, len(recurrence_matrix))):
+                    i = 0
+                    while i < len(recurrence_matrix) - offset:
+                        if recurrence_matrix[i, i + offset]:
+                            line_length = 1
+                            j = i + 1
+                            while j < len(recurrence_matrix) - offset and recurrence_matrix[j, j + offset]:
+                                line_length += 1
+                                j += 1
+                            if line_length >= min_line_length:
+                                diagonal_lines.append(line_length)
+                            i = j
+                        else:
+                            i += 1
                 
                 if diagonal_lines:
-                    features['rqa_determinism'] = np.sum(np.array(diagonal_lines) >= 2) / len(diagonal_lines)
+                    features['rqa_determinism'] = len(diagonal_lines) / max(1, np.sum(recurrence_matrix))
                     features['rqa_avg_diagonal_length'] = np.mean(diagonal_lines)
                     features['rqa_max_diagonal_length'] = np.max(diagonal_lines)
                 else:
@@ -768,33 +811,38 @@ class ComprehensiveFeatureExtractor:
                     features['rqa_avg_diagonal_length'] = 0
                     features['rqa_max_diagonal_length'] = 0
                 
-                # 层流性 (垂直线结构)
+                # 改进的层流性计算 - 检测垂直线结构
                 vertical_lines = []
                 for j in range(len(recurrence_matrix)):
-                    for i in range(j+1, min(j+50, len(recurrence_matrix))):
+                    i = 0
+                    while i < len(recurrence_matrix):
                         if recurrence_matrix[i, j]:
-                            length = 1
-                            k = 1
-                            while i+k < len(recurrence_matrix) and recurrence_matrix[i+k, j]:
-                                length += 1
+                            line_length = 1
+                            k = i + 1
+                            while k < len(recurrence_matrix) and recurrence_matrix[k, j]:
+                                line_length += 1
                                 k += 1
-                            if length > 1:
-                                vertical_lines.append(length)
+                            if line_length >= min_line_length:
+                                vertical_lines.append(line_length)
+                            i = k
+                        else:
+                            i += 1
                 
                 if vertical_lines:
-                    features['rqa_laminarity'] = np.sum(np.array(vertical_lines) >= 2) / len(vertical_lines)
+                    features['rqa_laminarity'] = len(vertical_lines) / max(1, np.sum(recurrence_matrix))
                     features['rqa_trapping_time'] = np.mean(vertical_lines)
                 else:
                     features['rqa_laminarity'] = 0
                     features['rqa_trapping_time'] = 0
                 
-                # 递归熵
+                # 递归熵 - 基于对角线长度分布
                 if diagonal_lines:
-                    hist, _ = np.histogram(diagonal_lines, bins=10, density=True)
+                    hist, _ = np.histogram(diagonal_lines, bins=min(10, len(set(diagonal_lines))), density=True)
                     hist = hist[hist > 0]
-                    features['rqa_entropy'] = -np.sum(hist * np.log2(hist))
+                    features['rqa_entropy'] = -np.sum(hist * np.log2(hist + 1e-10))
                 else:
                     features['rqa_entropy'] = 0
+                    
             else:
                 features.update({
                     'rqa_recurrence_rate': 0, 'rqa_determinism': 0,
@@ -823,47 +871,104 @@ class ComprehensiveFeatureExtractor:
         return embedded
     
     def _gasf_features(self, signal_data):
-        """Gramian Angular Field (GASF)特征"""
+        """Gramian Angular Field (GASF)特征 - 平衡版本"""
         features = {}
         
         try:
+            # 使用合理的信号长度，保证特征质量
+            if len(signal_data) > 256:
+                # 使用下采样保留信号特征
+                step = len(signal_data) // 256
+                signal_data = signal_data[::step][:256]
+            elif len(signal_data) < 32:
+                # 信号太短，用零填充
+                signal_data = np.pad(signal_data, (0, 32 - len(signal_data)), 'constant')
+            
             # 归一化到[-1, 1]
-            normalized = 2 * (signal_data - np.min(signal_data)) / (np.max(signal_data) - np.min(signal_data) + 1e-10) - 1
+            signal_range = np.max(signal_data) - np.min(signal_data)
+            if signal_range > 1e-10:
+                normalized = 2 * (signal_data - np.min(signal_data)) / signal_range - 1
+            else:
+                normalized = np.zeros_like(signal_data)
             
-            # 创建GASF矩阵
-            phi = np.arccos(normalized)
-            gasf = np.zeros((len(phi), len(phi)))
-            
-            for i in range(len(phi)):
-                for j in range(len(phi)):
-                    gasf[i, j] = np.cos(phi[i] + phi[j])
-            
-            # GASF统计特征
-            features['gasf_mean'] = np.mean(gasf)
-            features['gasf_std'] = np.std(gasf)
-            features['gasf_contrast'] = np.std(gasf) / (np.mean(gasf) + 1e-10)
-            
-            # 均匀性 (能量集中度)
-            features['gasf_uniformity'] = np.sum(gasf**2) / (gasf.shape[0] * gasf.shape[1])
-            
-            # 对称性
-            upper_triangle = np.triu(gasf, k=1)
-            lower_triangle = np.tril(gasf, k=-1)
-            symmetry_diff = np.abs(upper_triangle - lower_triangle.T)
-            features['gasf_symmetry'] = 1 - np.mean(symmetry_diff)
-            
-            # 对角线均值
-            diagonal = np.diag(gasf)
-            features['gasf_diagonal_mean'] = np.mean(diagonal)
+            # 为了计算效率，对于长信号使用分块计算
+            if len(normalized) > 128:
+                # 分成几个重叠的块来计算GASF特征
+                block_size = 128
+                overlap = 32
+                step_size = block_size - overlap
+                
+                block_features = []
+                for start in range(0, len(normalized) - block_size + 1, step_size):
+                    block = normalized[start:start + block_size]
+                    block_gasf = self._compute_gasf_block(block)
+                    block_features.append(block_gasf)
+                
+                if block_features:
+                    # 合并所有块的特征
+                    gasf_stats = np.concatenate(block_features)
+                    features['gasf_mean'] = np.mean(gasf_stats)
+                    features['gasf_std'] = np.std(gasf_stats)
+                    features['gasf_contrast'] = np.std(gasf_stats) / (np.mean(gasf_stats) + 1e-10)
+                    features['gasf_uniformity'] = np.mean(gasf_stats**2)
+                    features['gasf_symmetry'] = 1.0  # 对于分块方法，假设对称性
+                    features['gasf_diagonal_mean'] = np.mean(gasf_stats)
+                else:
+                    self._set_default_gasf_features(features)
+            else:
+                # 对于短信号，使用向量化的完整GASF计算
+                phi = np.arccos(np.clip(normalized, -1, 1))
+                phi_i, phi_j = np.meshgrid(phi, phi, indexing='ij')
+                gasf = np.cos(phi_i + phi_j)
+                
+                # GASF统计特征
+                features['gasf_mean'] = np.mean(gasf)
+                features['gasf_std'] = np.std(gasf)
+                features['gasf_contrast'] = np.std(gasf) / (np.mean(gasf) + 1e-10)
+                
+                # 均匀性 (能量集中度)
+                features['gasf_uniformity'] = np.sum(gasf**2) / (gasf.shape[0] * gasf.shape[1])
+                
+                # 对称性
+                upper_triangle = np.triu(gasf, k=1)
+                lower_triangle = np.tril(gasf, k=-1)
+                symmetry_diff = np.abs(upper_triangle - lower_triangle.T)
+                features['gasf_symmetry'] = 1 - np.mean(symmetry_diff)
+                
+                # 对角线均值
+                features['gasf_diagonal_mean'] = np.mean(np.diag(gasf))
             
         except Exception as e:
             print(f"GASF feature extraction failed: {e}")
-            features.update({
-                'gasf_mean': 0, 'gasf_std': 0, 'gasf_contrast': 0,
-                'gasf_uniformity': 0, 'gasf_symmetry': 0, 'gasf_diagonal_mean': 0
-            })
+            self._set_default_gasf_features(features)
         
         return features
+    
+    def _compute_gasf_block(self, signal_block):
+        """计算单个信号块的GASF特征"""
+        try:
+            phi = np.arccos(np.clip(signal_block, -1, 1))
+            phi_i, phi_j = np.meshgrid(phi, phi, indexing='ij')
+            gasf = np.cos(phi_i + phi_j)
+            
+            # 返回关键统计特征
+            return np.array([
+                np.mean(gasf),
+                np.std(gasf),
+                np.mean(np.diag(gasf)),
+                np.sum(gasf**2) / gasf.size,
+                np.max(gasf),
+                np.min(gasf)
+            ])
+        except:
+            return np.zeros(6)
+    
+    def _set_default_gasf_features(self, features):
+        """设置默认的GASF特征值"""
+        features.update({
+            'gasf_mean': 0, 'gasf_std': 0, 'gasf_contrast': 0,
+            'gasf_uniformity': 0, 'gasf_symmetry': 0, 'gasf_diagonal_mean': 0
+        })
     
     def _cepstral_features(self, signal_data):
         """倒谱分析特征"""
@@ -902,25 +1007,88 @@ class ComprehensiveFeatureExtractor:
         return features
     
     def extract_all_features(self, signal_data):
-        """提取所有特征"""
+        """提取所有特征 - 智能版本"""
         features = {}
         
-        # 时域特征
-        features.update(self.extract_time_domain_features(signal_data))
+        # 检查信号质量
+        signal_quality = self._assess_signal_quality(signal_data)
         
-        # 频域特征
+        # 基础特征（总是计算）
+        features.update(self.extract_time_domain_features(signal_data))
         features.update(self.extract_frequency_domain_features(signal_data))
         
-        # 时频域特征
-        features.update(self.extract_time_frequency_features(signal_data))
-        
-        # 故障特征频率分析特征
-        features.update(self.extract_fault_frequency_features(signal_data))
-        
-        # 高级信号分析特征
-        features.update(self.extract_advanced_signal_features(signal_data))
+        # 根据信号质量决定是否计算高级特征
+        if signal_quality['sufficient_length'] and signal_quality['adequate_variation']:
+            # 时频域特征
+            features.update(self.extract_time_frequency_features(signal_data))
+            
+            # 故障特征频率分析特征
+            features.update(self.extract_fault_frequency_features(signal_data))
+            
+            # 高级信号分析特征
+            features.update(self.extract_advanced_signal_features(signal_data))
+        else:
+            # 信号质量不足，使用默认值
+            features.update(self._get_default_advanced_features())
         
         return features
+    
+    def _assess_signal_quality(self, signal_data):
+        """评估信号质量"""
+        quality = {
+            'sufficient_length': len(signal_data) >= 512,  # 至少512个采样点
+            'adequate_variation': np.std(signal_data) > 1e-6,  # 有足够的变化
+            'not_constant': len(np.unique(signal_data)) > 10,  # 不是常数信号
+            'finite_values': np.all(np.isfinite(signal_data))  # 所有值都是有限的
+        }
+        return quality
+    
+    def _get_default_advanced_features(self):
+        """获取默认的高级特征值"""
+        default_features = {}
+        
+        # 时频域特征默认值
+        wavelet_features = [f'wavelet_scale_{i}_{stat}' for i in [1,2,4,8] for stat in ['mean', 'std', 'energy']]
+        for feature in wavelet_features:
+            default_features[feature] = 0
+        
+        default_features.update({
+            'stft_peak_freq': 0, 'stft_bandwidth': 0, 'stft_spectral_centroid': 0
+        })
+        
+        # 故障频率特征默认值
+        default_features.update({
+            'bpfi_amplitude': 0, 'bpfo_amplitude': 0, 'bsf_amplitude': 0, 'ftf_amplitude': 0,
+            'harmonic_bpfi': 0, 'harmonic_bpfo': 0, 'harmonic_bsf': 0,
+            'fault_freq_energy_ratio': 0, 'envelope_fault_indicators': 0
+        })
+        
+        # STFT特征默认值
+        default_features.update({
+            'stft_freq_centroid': 0, 'stft_time_centroid': 0,
+            'stft_freq_entropy': 0, 'stft_time_entropy': 0,
+            'stft_spectral_flatness': 0, 'stft_peak_to_average': 0
+        })
+        
+        # RQA特征默认值
+        default_features.update({
+            'rqa_recurrence_rate': 0, 'rqa_determinism': 0,
+            'rqa_avg_diagonal_length': 0, 'rqa_max_diagonal_length': 0,
+            'rqa_laminarity': 0, 'rqa_trapping_time': 0, 'rqa_entropy': 0
+        })
+        
+        # GASF特征默认值
+        default_features.update({
+            'gasf_mean': 0, 'gasf_std': 0, 'gasf_contrast': 0,
+            'gasf_uniformity': 0, 'gasf_symmetry': 0, 'gasf_diagonal_mean': 0
+        })
+        
+        # 倒谱特征默认值
+        default_features.update({
+            'cepstral_low_quefrency': 0, 'cepstral_high_quefrency': 0, 'cepstral_peak': 0
+        })
+        
+        return default_features
     
     def build_comprehensive_dataset(self):
         """构建全面的数据集"""
@@ -930,17 +1098,39 @@ class ComprehensiveFeatureExtractor:
         source_labels = []
         
         # 处理源域数据
-        for filename, data_info in self.source_data.items():
+        print(f"Processing {len(self.source_data)} source files...")
+        start_time = time.time()
+        
+        for i, (filename, data_info) in enumerate(self.source_data.items()):
+            file_start_time = time.time()
+            print(f"  Processing source file {i+1}/{len(self.source_data)}: {filename}")
             segments = self.preprocess_signal(data_info['data'], data_info['sampling_rate'])
-            for segment in segments[:3]:  # 限制分段数量
+            
+            for j, segment in enumerate(segments[:3]):  # 使用3个分段
+                segment_start_time = time.time()
                 features = self.extract_all_features(segment)
                 source_features.append(features)
                 source_labels.append(data_info['fault_type'])
+                
+                segment_time = time.time() - segment_start_time
+                print(f"    Segment {j+1}/3 completed in {segment_time:.2f}s ({len(features)} features)")
+            
+            file_time = time.time() - file_start_time
+            avg_time_per_file = (time.time() - start_time) / (i + 1)
+            remaining_files = len(self.source_data) - (i + 1)
+            eta = remaining_files * avg_time_per_file
+            
+            print(f"    File completed in {file_time:.2f}s. ETA: {eta/60:.1f} minutes")
         
         # 处理目标域数据
-        for filename, data_info in self.target_data.items():
+        print(f"Processing {len(self.target_data)} target files...")
+        target_start_time = time.time()
+        
+        for i, (filename, data_info) in enumerate(self.target_data.items()):
+            print(f"  Processing target file {i+1}/{len(self.target_data)}: {filename}")
             segments = self.preprocess_signal(data_info['data'], data_info['sampling_rate'])
-            for segment in segments[:3]:
+            
+            for j, segment in enumerate(segments[:3]):  # 使用3个分段
                 features = self.extract_all_features(segment)
                 target_features.append(features)
         
@@ -1050,8 +1240,8 @@ def main():
     dataset = extractor.build_comprehensive_dataset()
     
     # 保存数据集
-    dataset.to_csv(os.path.join(last_path,"05_junlan_method","comprehensive_features.csv"), index=False)
-    print("Comprehensive features saved to comprehensive_features.csv")
+    dataset.to_csv(os.path.join(last_path,"05_junlan_method","comprehensive_featuresV2.csv"), index=False)
+    print("Comprehensive features saved to comprehensive_featuresV2.csv")
     
     # 绘制特征分布
     extractor.plot_domain_feature_distributions(save_path=os.path.join(last_path,"05_junlan_method","comprehensive_feature_distributions.png"))

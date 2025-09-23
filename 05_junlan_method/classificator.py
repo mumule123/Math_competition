@@ -455,7 +455,7 @@ def main():
     save_path = os.path.join(last_path, "05_junlan_method","results")
     
     # 创建分类器 
-    classifier = SourceDomainClassifier(os.path.join(last_path, "05_junlan_method", "comprehensive_features.csv"))
+    classifier = SourceDomainClassifier(os.path.join(last_path, "05_junlan_method", "comprehensive_featuresV2.csv"))
     # 加载数据
     classifier.load_data()
     
